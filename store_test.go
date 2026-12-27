@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/lavluda/unixsession"
+	laravel "go.laravel.com"
 	"go.laravel.com/db"
 	"go.laravel.com/db/mysql"
+	"go.laravel.com/laraveltest"
 	"go.laravel.com/session"
 )
 
@@ -94,6 +96,54 @@ func TestDestroyOthers(t *testing.T) {
 		if got := read(t, ctx, store, id); got != want {
 			t.Errorf("%s: %q, want %q", id, got, want)
 		}
+	}
+}
+
+// MySQL compares a text column with a number as numbers, so "12-abc" would match 12.
+func TestDestroyOthersWithTextIDs(t *testing.T) {
+	ctx, conn, store := newStore(t)
+	if _, err := conn.Exec(ctx, "alter table "+table+" modify user_id varchar(36) null"); err != nil {
+		t.Fatal(err)
+	}
+	for _, userID := range []string{"12", "12-abc", "012"} {
+		write(t, ctx, store, "session of "+userID, "a", session.Write{UserID: userID})
+	}
+	if err := store.DestroyOthers(ctx, "12", ""); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"session of 12": "", "session of 12-abc": "a", "session of 012": "a"} {
+		if got := read(t, ctx, store, id); got != want {
+			t.Errorf("%s: %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestUserAgentThatIsNotUTF8(t *testing.T) {
+	ctx, conn, store := newStore(t)
+	write(t, ctx, store, "one", "a", session.Write{UserAgent: "caf\xe9"})
+	write(t, ctx, store, "one", "b", session.Write{UserAgent: "caf\xe9", Existing: true})
+	var agent string
+	if err := conn.QueryRowContext(ctx, "select user_agent from "+table).Scan(&agent); err != nil || agent != "caf\uFFFD" {
+		t.Errorf("%q, %v", agent, err)
+	}
+}
+
+func TestExpiryFollowsTheClockOfTheApplication(t *testing.T) {
+	_, _, store := newStore(t)
+	app := laraveltest.New(t, laravel.Options{Drivers: []db.Driver{mysql.Driver}},
+		laraveltest.Env(map[string]string{"DATABASE_URL": os.Getenv("UNIXSESSION_TEST_MYSQL_URL")}))
+	ctx := app.Context()
+	write(t, ctx, store, "one", "a", session.Write{})
+	app.Travel(2 * time.Hour)
+	if got := read(t, ctx, store, "one"); got != "" {
+		t.Errorf("after the lifetime: %q", got)
+	}
+	write(t, ctx, store, "one", "b", session.Write{})
+	if err := store.CollectGarbage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, ctx, store, "one"); got != "b" {
+		t.Errorf("written at the new time: %q", got)
 	}
 }
 

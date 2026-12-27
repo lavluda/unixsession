@@ -13,10 +13,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strconv"
+	"strings"
 	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/session"
 )
@@ -59,8 +60,19 @@ func (s *Store) tableName() string {
 	return "sessions"
 }
 
-func (s *Store) idleSinceUnix() int64 {
-	return time.Now().Unix() - int64(s.Lifetime.Seconds())
+func (s *Store) idleSinceUnix(ctx context.Context) int64 {
+	return now(ctx).Unix() - int64(s.Lifetime.Seconds())
+}
+
+// now reads the clock of the application, which a test can move. date.Now panics
+// when ctx carries only a database connection.
+func now(ctx context.Context) (t time.Time) {
+	defer func() {
+		if recover() != nil {
+			t = time.Now()
+		}
+	}()
+	return date.Now(ctx)
 }
 
 // Read returns the payload for id, or nil, nil if it is absent or expired.
@@ -72,7 +84,7 @@ func (s *Store) Read(ctx context.Context, id string) ([]byte, error) {
 	res, err := db.SelectOne[row](
 		c,
 		"SELECT payload FROM `"+s.tableName()+"` WHERE id = ? AND last_activity >= ? LIMIT 1",
-		id, s.idleSinceUnix(),
+		id, s.idleSinceUnix(ctx),
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -89,11 +101,7 @@ func (s *Store) Write(ctx context.Context, id string, payload []byte, w session.
 	c := s.connCtx(ctx)
 	var userID any
 	if w.UserID != "" {
-		if n, err := strconv.ParseInt(w.UserID, 10, 64); err == nil {
-			userID = n
-		} else {
-			userID = w.UserID
-		}
+		userID = w.UserID
 	}
 	var ip any
 	if w.IP != "" {
@@ -101,15 +109,16 @@ func (s *Store) Write(ctx context.Context, id string, payload []byte, w session.
 	}
 	var ua any
 	if w.UserAgent != "" {
-		ua = w.UserAgent
+		// MySQL refuses text that is not UTF-8, and a client can send any bytes.
+		ua = strings.ToValidUTF8(w.UserAgent, "\uFFFD")
 	}
-	now := time.Now().Unix()
+	lastActivity := now(ctx).Unix()
 
 	if w.Existing {
 		_, err := db.Exec(
 			c,
 			"UPDATE `"+s.tableName()+"` SET user_id = ?, ip_address = ?, user_agent = ?, payload = ?, last_activity = ? WHERE id = ?",
-			userID, ip, ua, string(payload), now, id,
+			userID, ip, ua, string(payload), lastActivity, id,
 		)
 		return err
 	}
@@ -118,7 +127,7 @@ func (s *Store) Write(ctx context.Context, id string, payload []byte, w session.
 		c,
 		"INSERT INTO `"+s.tableName()+"` (id, user_id, ip_address, user_agent, payload, last_activity) VALUES (?, ?, ?, ?, ?, ?) "+
 			"ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), ip_address = VALUES(ip_address), user_agent = VALUES(user_agent), payload = VALUES(payload), last_activity = VALUES(last_activity)",
-		id, userID, ip, ua, string(payload), now,
+		id, userID, ip, ua, string(payload), lastActivity,
 	)
 	return err
 }
@@ -131,16 +140,13 @@ func (s *Store) Destroy(ctx context.Context, id string) error {
 
 // DestroyOthers deletes every session of userID except the session except.
 func (s *Store) DestroyOthers(ctx context.Context, userID, except string) error {
-	var uid any = userID
-	if n, err := strconv.ParseInt(userID, 10, 64); err == nil {
-		uid = n
-	}
-	_, err := db.Exec(s.connCtx(ctx), "DELETE FROM `"+s.tableName()+"` WHERE user_id = ? AND id <> ?", uid, except)
+	// The id stays text: MySQL would compare a number with each value of a text column as a number.
+	_, err := db.Exec(s.connCtx(ctx), "DELETE FROM `"+s.tableName()+"` WHERE user_id = ? AND id <> ?", userID, except)
 	return err
 }
 
 // CollectGarbage deletes expired sessions.
 func (s *Store) CollectGarbage(ctx context.Context) error {
-	_, err := db.Exec(s.connCtx(ctx), "DELETE FROM `"+s.tableName()+"` WHERE last_activity < ?", s.idleSinceUnix())
+	_, err := db.Exec(s.connCtx(ctx), "DELETE FROM `"+s.tableName()+"` WHERE last_activity < ?", s.idleSinceUnix(ctx))
 	return err
 }

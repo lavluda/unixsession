@@ -28,8 +28,16 @@ Requires Go 1.27 or later.
 
 ## Quick start
 
+Call `Register` in the `Register` option of the application. go.laravel.com does not let a
+package replace a built-in driver, so it fails in the `Register` method of a package.
+
 ```go
-unixsession.Register(app) // replaces the "database" session driver
+laravel.Options{
+	Register: func(app *laravel.Registrar) error {
+		unixsession.Register(app) // replaces the "database" session driver
+		return nil
+	},
+}
 ```
 
 Set `SESSION_DRIVER=database`. The store reads `SESSION_LIFETIME` (minutes,

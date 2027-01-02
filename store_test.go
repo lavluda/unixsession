@@ -2,16 +2,21 @@ package unixsession_test
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/lavluda/unixsession"
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/db"
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/routing"
 	"go.laravel.com/session"
+	"go.laravel.com/web"
 )
 
 const table = "unixsession_test_sessions"
@@ -144,6 +149,89 @@ func TestExpiryFollowsTheClockOfTheApplication(t *testing.T) {
 	}
 	if got := read(t, ctx, store, "one"); got != "b" {
 		t.Errorf("written at the new time: %q", got)
+	}
+}
+
+const phpID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// phpPayloads are what Laravel (PHP) stores: base64 of the serialized, JSON or encrypted data.
+var phpPayloads = map[string]string{
+	"serialized": base64.StdEncoding.EncodeToString([]byte(`a:2:{s:6:"_token";s:3:"abc";s:4:"cart";s:2:"A1";}`)),
+	"json":       base64.StdEncoding.EncodeToString([]byte(`{"_token":"abc","cart":"A1"}`)),
+	"encrypted": base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(
+		[]byte(`{"iv":"AAAAAAAAAAAAAAAAAAAAAA==","value":"AAAA","mac":"00","tag":""}`)))),
+}
+
+func putPHP(t *testing.T, conn *db.DB, payload string) {
+	t.Helper()
+	if _, err := conn.Exec(t.Context(), "replace into "+table+" (id, user_id, ip_address, user_agent, payload, last_activity) values (?, 42, 'ip', 'agent', ?, ?)",
+		phpID, payload, time.Now().Unix()-60); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkPHP(t *testing.T, conn *db.DB, payload string) {
+	t.Helper()
+	var got string
+	err := conn.QueryRowContext(t.Context(), "select concat_ws('|', user_id, ip_address, user_agent, payload, last_activity < unix_timestamp() - 30) from "+table+" where id = ?", phpID).Scan(&got)
+	if want := "42|ip|agent|" + payload + "|1"; err != nil || got != want {
+		t.Errorf("the PHP row is %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestPHPSessionStays(t *testing.T) {
+	ctx, conn, store := newStore(t)
+	for name, payload := range phpPayloads {
+		t.Run(name, func(t *testing.T) {
+			putPHP(t, conn, payload)
+			if got := read(t, ctx, store, phpID); got != "" {
+				t.Errorf("read: %q", got)
+			}
+			write(t, ctx, store, phpID, `{"token":"x"}`, session.Write{UserID: "7"})
+			checkPHP(t, conn, payload)
+			write(t, ctx, store, phpID, `{"token":"x"}`, session.Write{Existing: true, UserID: "7"})
+			checkPHP(t, conn, payload)
+			if err := store.Destroy(ctx, phpID); err != nil {
+				t.Fatal(err)
+			}
+			checkPHP(t, conn, payload)
+		})
+	}
+}
+
+// A page of a Go application gets the session cookie of the PHP application.
+func TestPHPSessionStaysAfterARequest(t *testing.T) {
+	_, conn, _ := newStore(t)
+	for _, encrypt := range []string{"false", "true"} {
+		t.Run("SESSION_ENCRYPT="+encrypt, func(t *testing.T) {
+			app := laraveltest.New(t, laravel.Options{
+				Drivers:  []db.Driver{mysql.Driver},
+				Register: func(r *laravel.Registrar) error { unixsession.Register(r); return nil },
+				Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/count", func(r *web.Request) *web.Response {
+						n, _ := r.Session().Value[int]("n")
+						r.Session().Put("n", n+1)
+						return web.Text("count " + strconv.Itoa(n))
+					})
+					route.Get("/login", func(r *web.Request) *web.Response {
+						r.Session().Regenerate()
+						return web.Text("in")
+					})
+				}},
+			}, laraveltest.Env(map[string]string{
+				"DATABASE_URL": os.Getenv("UNIXSESSION_TEST_MYSQL_URL"), "APP_KEY": "base64:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+				"SESSION_DRIVER": "database", "SESSION_TABLE": table, "SESSION_COOKIE": "shared", "SESSION_ENCRYPT": encrypt,
+			}))
+			// The session of a Go visitor is kept.
+			for _, want := range []string{"count 0", "count 1", "count 2"} {
+				app.Get("/count").AssertOK().AssertSee(want)
+			}
+			for _, path := range []string{"/count", "/login"} {
+				putPHP(t, conn, phpPayloads["serialized"])
+				app.WithCookie("shared", phpID).Get(path).AssertOK()
+				checkPHP(t, conn, phpPayloads["serialized"])
+			}
+		})
 	}
 }
 

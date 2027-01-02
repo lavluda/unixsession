@@ -6,6 +6,12 @@
 // The store shares the table, not the payload format: a session that PHP wrote
 // is not readable as a Go session, and the reverse.
 //
+// Warning: when a PHP application uses the same table on the same domain, give the
+// Go application its own cookie name, for example SESSION_COOKIE=go_session. With the
+// same cookie name and the same APP_KEY both use one session id, and each signs the
+// visitor out of the other. The store does not overwrite the row of a PHP session, but
+// PHP does overwrite the row of a Go session.
+//
 // The queries use MySQL syntax, so it works with MySQL and MariaDB only.
 package unixsession
 
@@ -13,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -21,6 +28,11 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/session"
 )
+
+// isPHP is the SQL condition for a row that PHP wrote. PHP stores base64, which starts
+// with YTo for serialized data ("a:"), eyJ for JSON ("{") and ZXlK for encrypted data.
+// A Go payload starts with "{", or with eyJpdiI6 when it is encrypted.
+const isPHP = "(payload LIKE 'YTo%' OR payload LIKE 'ZXlK%' OR (payload LIKE 'eyJ%' AND payload NOT LIKE 'eyJpdiI6%'))"
 
 // Store implements session.Store, session.GarbageCollector, and
 // session.UserSessions.
@@ -75,15 +87,17 @@ func now(ctx context.Context) (t time.Time) {
 	return date.Now(ctx)
 }
 
-// Read returns the payload for id, or nil, nil if it is absent or expired.
+// Read returns the payload for id, or nil, nil if it is absent, expired or a session
+// of PHP.
 func (s *Store) Read(ctx context.Context, id string) ([]byte, error) {
 	type row struct {
 		Payload string `db:"payload"`
+		PHP     bool   `db:"php"`
 	}
 	c := db.Writer(s.connCtx(ctx))
 	res, err := db.SelectOne[row](
 		c,
-		"SELECT payload FROM `"+s.tableName()+"` WHERE id = ? AND last_activity >= ? LIMIT 1",
+		"SELECT payload, "+isPHP+" AS php FROM `"+s.tableName()+"` WHERE id = ? AND last_activity >= ? LIMIT 1",
 		id, s.idleSinceUnix(ctx),
 	)
 	if err != nil {
@@ -92,11 +106,16 @@ func (s *Store) Read(ctx context.Context, id string) ([]byte, error) {
 		}
 		return nil, err
 	}
+	if res.PHP {
+		slog.WarnContext(ctx, "unixsession: the session cookie names a session of a PHP application; set another SESSION_COOKIE for the Go application")
+		return nil, nil
+	}
 	return []byte(res.Payload), nil
 }
 
 // Write saves payload and request metadata for id. When w.Existing is true it
 // only updates, so a request that overlaps a sign-out cannot restore the session.
+// It leaves the row of a PHP session as it is.
 func (s *Store) Write(ctx context.Context, id string, payload []byte, w session.Write) error {
 	c := s.connCtx(ctx)
 	var userID any
@@ -117,24 +136,29 @@ func (s *Store) Write(ctx context.Context, id string, payload []byte, w session.
 	if w.Existing {
 		_, err := db.Exec(
 			c,
-			"UPDATE `"+s.tableName()+"` SET user_id = ?, ip_address = ?, user_agent = ?, payload = ?, last_activity = ? WHERE id = ?",
+			"UPDATE `"+s.tableName()+"` SET user_id = ?, ip_address = ?, user_agent = ?, payload = ?, last_activity = ? WHERE id = ? AND NOT "+isPHP,
 			userID, ip, ua, string(payload), lastActivity, id,
 		)
 		return err
 	}
 
+	// MySQL assigns from left to right, so payload comes last: isPHP reads it.
+	var updates []string
+	for _, column := range []string{"user_id", "ip_address", "user_agent", "last_activity", "payload"} {
+		updates = append(updates, column+" = IF("+isPHP+", "+column+", VALUES("+column+"))")
+	}
 	_, err := db.Exec(
 		c,
 		"INSERT INTO `"+s.tableName()+"` (id, user_id, ip_address, user_agent, payload, last_activity) VALUES (?, ?, ?, ?, ?, ?) "+
-			"ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), ip_address = VALUES(ip_address), user_agent = VALUES(user_agent), payload = VALUES(payload), last_activity = VALUES(last_activity)",
+			"ON DUPLICATE KEY UPDATE "+strings.Join(updates, ", "),
 		id, userID, ip, ua, string(payload), lastActivity,
 	)
 	return err
 }
 
-// Destroy deletes the session id.
+// Destroy deletes the session id, unless it is a session of PHP.
 func (s *Store) Destroy(ctx context.Context, id string) error {
-	_, err := db.Exec(s.connCtx(ctx), "DELETE FROM `"+s.tableName()+"` WHERE id = ?", id)
+	_, err := db.Exec(s.connCtx(ctx), "DELETE FROM `"+s.tableName()+"` WHERE id = ? AND NOT "+isPHP, id)
 	return err
 }
 

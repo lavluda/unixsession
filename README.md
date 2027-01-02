@@ -9,7 +9,7 @@
 
 **A go.laravel.com session store for a `sessions` table with an integer `last_activity`.**
 
-[Install](#install) · [Quick start](#quick-start) · [Limits](#limits) · [Tests](#tests) · [License](#license)
+[Install](#install) · [Quick start](#quick-start) · [Sharing with PHP](#sharing-the-table-with-a-php-application) · [Limits](#limits) · [Tests](#tests) · [License](#license)
 
 A [go.laravel.com](https://go.laravel.com) session store for a `sessions` table
 whose `last_activity` column is an integer of Unix seconds.
@@ -42,6 +42,23 @@ laravel.Options{
 
 Set `SESSION_DRIVER=database`. The store reads `SESSION_LIFETIME` (minutes,
 default 120), `SESSION_CONNECTION` and `SESSION_TABLE` (default `sessions`).
+
+## Sharing the table with a PHP application
+
+**Give the Go application its own session cookie name:**
+
+```sh
+SESSION_COOKIE=go_session # in the .env of the Go application only
+```
+
+Without it, a PHP and a Go application on one domain with the same table, `APP_KEY` and cookie
+name use the same session id, but cannot read each other's data. Each then signs the visitor out
+of the other, and PHP overwrites the Go session.
+
+The store does not overwrite or delete the row of a PHP session when it gets such a cookie: it
+logs a warning and treats the visitor as new. This saves the data of PHP, but it does not replace
+the setting above. The visitor gets a new cookie in place of the PHP one, or, with go.laravel.com
+v0.2.0, no Go session is saved until the visitor signs in to the Go application.
 
 ## Limits
 

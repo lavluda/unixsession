@@ -24,7 +24,7 @@ table. This store can, without a migration.
 go get github.com/lavluda/unixsession
 ```
 
-Requires Go 1.27 or later.
+Requires Go 1.27 and go.laravel.com v0.3.0, or later.
 
 ## Quick start
 
@@ -57,8 +57,8 @@ of the other, and PHP overwrites the Go session.
 
 The store does not overwrite or delete the row of a PHP session when it gets such a cookie: it
 logs a warning and treats the visitor as new. This saves the data of PHP, but it does not replace
-the setting above. The visitor gets a new cookie in place of the PHP one, or, with go.laravel.com
-v0.2.0, no Go session is saved until the visitor signs in to the Go application.
+the setting above. The visitor gets a new cookie in place of the PHP one. PHP sessions
+written by igbinary or another custom serializer are not recognised, so they are overwritten.
 
 Also set `SESSION_LIFETIME` to at least that of the PHP application: the sweep of old sessions
 deletes PHP rows too.

@@ -231,6 +231,13 @@ func TestPHPSessionStaysAfterARequest(t *testing.T) {
 				app.WithCookie("shared", phpID).Get(path).AssertOK()
 				checkPHP(t, conn, phpPayloads["serialized"])
 			}
+
+			// What a visitor with a PHP cookie stores before the sign-in is there afterwards.
+			app.WithCookie("shared", phpID).Get("/count").AssertSee("count 0")
+			app.Get("/count").AssertSee("count 1")
+			app.Get("/login").AssertOK()
+			app.Get("/count").AssertSee("count 2")
+			checkPHP(t, conn, phpPayloads["serialized"])
 		})
 	}
 }

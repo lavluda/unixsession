@@ -10,7 +10,8 @@
 // Go application its own cookie name, for example SESSION_COOKIE=go_session. With the
 // same cookie name and the same APP_KEY both use one session id, and each signs the
 // visitor out of the other. The store does not overwrite the row of a PHP session, but
-// PHP does overwrite the row of a Go session.
+// PHP does overwrite the row of a Go session. Also set SESSION_LIFETIME to at least
+// that of the PHP application, because the sweep deletes PHP rows too.
 //
 // The queries use MySQL syntax, so it works with MySQL and MariaDB only.
 package unixsession

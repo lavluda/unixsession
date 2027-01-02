@@ -60,6 +60,9 @@ logs a warning and treats the visitor as new. This saves the data of PHP, but it
 the setting above. The visitor gets a new cookie in place of the PHP one, or, with go.laravel.com
 v0.2.0, no Go session is saved until the visitor signs in to the Go application.
 
+Also set `SESSION_LIFETIME` to at least that of the PHP application: the sweep of old sessions
+deletes PHP rows too.
+
 ## Limits
 
 - The table is shared, the payload is not: PHP and Go cannot read each other's
